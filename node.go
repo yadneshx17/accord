@@ -68,13 +68,29 @@ func (n *Node) SetClient(peer CandidateID, client accordproto.AccordClient) {
 	n.clients[peer] = client
 }
 
+func (n *Node) Term() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.currentTerm
+}
+
+// LeaderTerm returns (currentTerm, true) if the node is currently leader.
+func (n *Node) LeaderTerm() (int, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.currentTerm, n.role == leader
+}
+
 func (n *Node) Start() {
 	go n.timerLoop()
 }
 
 // single role-dependent time.Timer (50ms heartbeat / 150–300ms randomized election)
 func (n *Node) timerLoop() {
-	timer := time.NewTimer(n.timerDuration(n.role))
+	n.mu.Lock()
+	role := n.role
+	n.mu.Unlock()
+	timer := time.NewTimer(n.timerDuration(role))
 	defer timer.Stop()
 
 	for {
@@ -191,8 +207,8 @@ func (n *Node) startElection() {
 			// higher term in reply -> step down
 			if int(rep.Term) > n.currentTerm {
 				n.currentTerm = int(rep.Term)
-				n.role = follower
 				n.votedFor = nil
+				n.stepDown()
 				n.mu.Unlock()
 				return
 			}
@@ -303,13 +319,19 @@ func (n *Node) sendHeartbeat(peer CandidateID) {
 	defer n.mu.Unlock()
 	if int(rep.Term) > n.currentTerm {
 		n.currentTerm = int(rep.Term)
-		n.role = follower
 		n.votedFor = nil
+		n.stepDown()
 	}
 }
 
-func (n *Node) becomeFollowr() {
-
+// stepDown converts the node to follower and stops heartbeat senders.
+// caller must hold n.mu.
+func (n *Node) stepDown() {
+	n.role = follower
+	if n.senderStop != nil {
+		close(n.senderStop)
+		n.senderStop = nil
+	}
 }
 
 // Client Methods
@@ -337,8 +359,8 @@ func (n *Node) HandleRequestVote(req *accordproto.RequestVoteRequest) *accordpro
 
 	if req.Term > int64(n.currentTerm) {
 		n.currentTerm = int(req.Term)
-		n.role = follower
 		n.votedFor = nil
+		n.stepDown()
 	}
 
 	if n.votedFor == nil || *n.votedFor == CandidateID(req.CandidateId) {
@@ -376,16 +398,17 @@ func (n *Node) HandleAppendEntries(req *accordproto.AppendEntriesRequest) *accor
 
 	if req.Term > int64(n.currentTerm) {
 		n.currentTerm = int(req.Term)
-		// step down.
-		// if AppendEntreis RPC received from new leader; convert to follower
-		n.role = follower
 		n.votedFor = nil
+		n.stepDown()
 
 		// To Do
 		// prevLogIndex/prevLogTerm match,
 		// conflict delete,
 		// append entries,
 		// advance commitIndex from leaderCommit.
+	} else if n.role == candidate {
+		// AppendEntries RPC received from new leader (same term) -> convert to follower
+		n.stepDown()
 	}
 
 	n.resetElectionTimeout()
