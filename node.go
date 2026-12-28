@@ -1,10 +1,13 @@
 package accord
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"sync"
 	"time"
+
+	accordproto "github.com/yadneshx17/accord/proto"
 )
 
 type CandidateID string
@@ -25,9 +28,10 @@ const (
 )
 
 type Node struct {
-	id    CandidateID
-	peers []CandidateID
-	role  Role
+	id      CandidateID
+	peers   []CandidateID
+	clients map[CandidateID]accordproto.AccordClient
+	role    Role
 
 	mu          sync.Mutex
 	currentTerm int
@@ -37,7 +41,7 @@ type Node struct {
 	commitIndex int
 	lastApplied int
 
-	// reinitalised after election
+	// initalised after election
 	nextIndex  map[CandidateID]int
 	matchIndex map[CandidateID]int
 
@@ -52,15 +56,21 @@ func NewNode(id CandidateID, peers []CandidateID) *Node {
 	return &Node{
 		id:         id,
 		peers:      peers,
+		clients:    make(map[CandidateID]accordproto.AccordClient, len(peers)),
 		resetTimer: make(chan struct{}, 1), // heartbeat handler can reqeust a reset without waiting for the timer goroutine to be ready to receive.
 		stopCh:     make(chan struct{}),
 	}
+}
+
+func (n *Node) SetClient(peer CandidateID, client accordproto.AccordClient) {
+	n.clients[peer] = client
 }
 
 func (n *Node) Start() {
 	go n.timerLoop()
 }
 
+// single role-dependent time.Timer (50ms heartbeat / 150–300ms randomized election)
 func (n *Node) timerLoop() {
 	timer := time.NewTimer(n.timerDuration(n.role))
 	defer timer.Stop()
@@ -76,6 +86,7 @@ func (n *Node) timerLoop() {
 			case leader:
 				fmt.Printf("Heartbeat NodeID: %s\n", n.id)
 				// to do send heartbeats
+				//  long-lived sender goroutine per peer sending empty AppendEntries every 50ms; handle replies (higher-term step-down).
 			default:
 				fmt.Printf("Election Timeout NodeID: %s\n", n.id)
 				n.startElection()
@@ -103,9 +114,9 @@ func (n *Node) timerDuration(role Role) time.Duration {
 }
 
 func resetTimer(timer *time.Timer, d time.Duration) {
+	// drain to avoid stale fires
 	if !timer.Stop() {
 		select {
-		// drain to avoid stale fires
 		case <-timer.C:
 		default:
 		}
@@ -137,5 +148,117 @@ func (n *Node) startElection() {
 }
 
 func randomElectionTimeout() time.Duration {
+	// 150-300ms
 	return time.Duration(150+rand.Intn(151)) * time.Millisecond
+}
+
+func (n *Node) becomeLeader() {
+	n.mu.Lock()
+	n.role = leader
+
+	lastLogIndex := len(n.log)
+	n.nextIndex = make(map[CandidateID]int, len(n.peers))
+	n.matchIndex = make(map[CandidateID]int, len(n.peers))
+	for _, peer := range n.peers {
+		n.nextIndex[peer] = lastLogIndex + 1
+		n.matchIndex[peer] = 0
+	}
+
+	term := n.currentTerm
+	leaderID := n.id
+	n.mu.Unlock()
+
+	n.resetElectionTimeout() // switch timer to heartbeat interval
+	fmt.Printf("Leader NodeID: %s, Term: %d.\n", leaderID, term)
+
+	// TODO: send initial empty AppendEntries to each peer.
+	// Requires peer clients (transport/cluster wiring) and long-lived sender goroutines per peer.
+	// n.broadcastAppendEntries()
+}
+
+func (n *Node) becomeFollowr() {
+
+}
+
+// Client Methods
+func (n *Node) sendRequestVote(ctx context.Context, peer CandidateID,
+	req *accordproto.RequestVoteRequest) (*accordproto.RequestVoteResponse, error) {
+	return n.clients[peer].RequestVote(ctx, req)
+}
+
+func (n *Node) sendAppendEntries(ctx context.Context, peer CandidateID,
+	req *accordproto.AppendEntriesRequest) (*accordproto.AppendEntriesResponse, error) {
+	return n.clients[peer].AppendEntries(ctx, req)
+}
+
+// IN-coming RPC Handlers
+func (n *Node) HandleRequestVote(req *accordproto.RequestVoteRequest) *accordproto.RequestVoteResponse {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if req.Term < int64(n.currentTerm) {
+		return &accordproto.RequestVoteResponse{
+			Term:        int64(n.currentTerm),
+			VoteGranted: false,
+		}
+	}
+
+	if req.Term > int64(n.currentTerm) {
+		n.currentTerm = int(req.Term)
+		n.role = follower
+		n.votedFor = nil
+	}
+
+	if n.votedFor == nil || *n.votedFor == CandidateID(req.CandidateId) {
+		v := CandidateID(req.CandidateId)
+		n.votedFor = &v
+		n.resetElectionTimeout()
+
+		// To Do
+		// log consistency/freshness check
+		// candidate’s log is at least as up-to-date as receiver’s log
+		// before granting vote.
+
+		return &accordproto.RequestVoteResponse{
+			Term:        int64(n.currentTerm),
+			VoteGranted: true,
+		}
+	}
+
+	return &accordproto.RequestVoteResponse{
+		Term:        int64(n.currentTerm),
+		VoteGranted: false,
+	}
+}
+
+func (n *Node) HandleAppendEntries(req *accordproto.AppendEntriesRequest) *accordproto.AppendEntriesResponse {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if req.Term < int64(n.currentTerm) {
+		return &accordproto.AppendEntriesResponse{
+			Term:    int64(n.currentTerm),
+			Success: false,
+		}
+	}
+
+	if req.Term >= int64(n.currentTerm) {
+		n.currentTerm = int(req.Term)
+		// step down.
+		n.role = follower
+		n.votedFor = nil
+
+		// To Do
+		// prevLogIndex/prevLogTerm match,
+		// conflict delete,
+		// append entries,
+		// advance commitIndex from leaderCommit.
+	}
+
+	n.resetElectionTimeout()
+
+	return &accordproto.AppendEntriesResponse{
+		Term:    int64(n.currentTerm),
+		Success: true,
+	}
 }
