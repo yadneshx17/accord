@@ -46,6 +46,8 @@ type Node struct {
 	matchIndex map[CandidateID]int
 
 	resetTimer chan struct{}
+	// pre-leadership cancellation channel :_)
+	senderStop chan struct{}
 	stopCh     chan struct{}
 	stopOnce   sync.Once
 }
@@ -84,10 +86,9 @@ func (n *Node) timerLoop() {
 
 			switch role {
 			case leader:
-				fmt.Printf("Heartbeat NodeID: %s\n", n.id)
-				// to do send heartbeats
-				//  long-lived sender goroutine per peer sending empty AppendEntries every 50ms; handle replies (higher-term step-down).
+				// heartbeats are sent by the long-lived per-peer sender goroutines
 			default:
+				// if election timeout elapse: start new startElection
 				fmt.Printf("Election Timeout NodeID: %s\n", n.id)
 				n.startElection()
 			}
@@ -132,19 +133,88 @@ func (n *Node) resetElectionTimeout() {
 }
 
 func (n *Node) Stop() {
-	n.stopOnce.Do(func() { close(n.stopCh) })
+	n.stopOnce.Do(func() {
+		n.mu.Lock()
+		if n.senderStop != nil {
+			close(n.senderStop)
+			n.senderStop = nil
+		}
+		n.mu.Unlock()
+		close(n.stopCh)
+	})
 }
 
 func (n *Node) startElection() {
 	n.mu.Lock()
+	// follower -> candidate
 	n.role = candidate
+	// increment currentTerm
 	n.currentTerm++
-
+	term := n.currentTerm
+	// Vote for self
 	v := n.id
 	// points to the ID that was voted for in that term, not to n.id, which would silently change if the node's field ever changed.
 	n.votedFor = &v
-	fmt.Printf("NodeID: %s, Term: %d.\n", n.id, n.currentTerm)
+	// fmt.Printf("NodeID: %s, Term: %d.\n", n.id, n.currentTerm)
+	lastLogIndex := len(n.log)
+	var lastLogTerm int64
+	if len(n.log) > 0 {
+		lastLogTerm = int64(n.log[len(n.log)-1].termNo)
+	}
+
+	req := &accordproto.RequestVoteRequest{
+		Term:         int64(term),
+		CandidateId:  string(n.id),
+		LastLogIndex: int64(lastLogIndex),
+		LastLogTerm:  lastLogTerm,
+	}
+	peers := append([]CandidateID(nil), n.peers...)
 	n.mu.Unlock()
+	// reset election timer (role is now candidate -> 150-300ms)
+	n.resetElectionTimeout()
+
+	totalServers := len(peers) + 1 // 1 = self
+	majority := totalServers/2 + 1 // more than half
+	votes := 1                     // self vote
+
+	// send RequestVote RPC to all other servers, one goroutine per peer
+	for _, peer := range peers {
+		go func(peer CandidateID) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+
+			rep, err := n.sendRequestVote(ctx, peer, req)
+			if err != nil {
+				return
+			}
+			n.mu.Lock()
+			// higher term in reply -> step down
+			if int(rep.Term) > n.currentTerm {
+				n.currentTerm = int(rep.Term)
+				n.role = follower
+				n.votedFor = nil
+				n.mu.Unlock()
+				return
+			}
+
+			// ignore stale votes: only accept while still candidate in same term
+			if n.role != candidate || n.currentTerm != term {
+				n.mu.Unlock()
+				return
+			}
+
+			// if votes received from majority servers become leader
+			if rep.VoteGranted {
+				votes++
+				if votes >= majority {
+					n.mu.Unlock()
+					n.becomeLeader() // takes n.mu itself, so unlocked here
+					return
+				}
+			}
+			n.mu.Unlock()
+		}(peer)
+	}
 }
 
 func randomElectionTimeout() time.Duration {
@@ -154,7 +224,19 @@ func randomElectionTimeout() time.Duration {
 
 func (n *Node) becomeLeader() {
 	n.mu.Lock()
+	if n.role != candidate {
+		n.mu.Unlock()
+		return
+	}
 	n.role = leader
+
+	// cancel the previous leadership term's heartbeat senders before launching new ones.
+	// Stops old leader's heartbeat goroutines immediately on step-down/re-election.
+	if n.senderStop != nil {
+		close(n.senderStop)
+	}
+	senderStop := make(chan struct{})
+	n.senderStop = senderStop
 
 	lastLogIndex := len(n.log)
 	n.nextIndex = make(map[CandidateID]int, len(n.peers))
@@ -171,9 +253,59 @@ func (n *Node) becomeLeader() {
 	n.resetElectionTimeout() // switch timer to heartbeat interval
 	fmt.Printf("Leader NodeID: %s, Term: %d.\n", leaderID, term)
 
-	// TODO: send initial empty AppendEntries to each peer.
-	// Requires peer clients (transport/cluster wiring) and long-lived sender goroutines per peer.
-	// n.broadcastAppendEntries()
+	// dedicated long-lived sender goroutine per peer
+	for _, peer := range n.peers {
+		go n.appendSender(peer, senderStop)
+	}
+}
+
+func (n *Node) appendSender(peer CandidateID, stop <-chan struct{}) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+
+	// initial empty AppendEntries immediately on becoming leader
+	n.sendHeartbeat(peer)
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-n.stopCh:
+			return
+		case <-ticker.C:
+			n.sendHeartbeat(peer)
+		}
+	}
+}
+
+func (n *Node) sendHeartbeat(peer CandidateID) {
+	n.mu.Lock()
+	if n.role != leader {
+		n.mu.Unlock()
+		return
+	}
+	req := &accordproto.AppendEntriesRequest{
+		Term:         int64(n.currentTerm),
+		LeaderId:     string(n.id),
+		LeaderCommit: int64(n.commitIndex),
+	}
+	n.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	rep, err := n.sendAppendEntries(ctx, peer, req)
+	if err != nil {
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if int(rep.Term) > n.currentTerm {
+		n.currentTerm = int(rep.Term)
+		n.role = follower
+		n.votedFor = nil
+	}
 }
 
 func (n *Node) becomeFollowr() {
@@ -242,9 +374,10 @@ func (n *Node) HandleAppendEntries(req *accordproto.AppendEntriesRequest) *accor
 		}
 	}
 
-	if req.Term >= int64(n.currentTerm) {
+	if req.Term > int64(n.currentTerm) {
 		n.currentTerm = int(req.Term)
 		// step down.
+		// if AppendEntreis RPC received from new leader; convert to follower
 		n.role = follower
 		n.votedFor = nil
 
