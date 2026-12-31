@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/yadneshx17/accord"
+	"github.com/yadneshx17/accord/internal/statemachine"
 	"github.com/yadneshx17/accord/transport"
 )
 
@@ -36,7 +37,7 @@ func Start() (*Cluster, error) {
 				peers = append(peers, p)
 			}
 		}
-		node := accord.NewNode(id, peers)
+		node := accord.NewNode(id, peers, &statemachine.Dummy{})
 		srv := transport.NewServer(node)
 		addr, err := srv.Start()
 		if err != nil {

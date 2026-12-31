@@ -12,9 +12,11 @@ import (
 
 type CandidateID string
 
+// LogEntry is one command in the Raft log. log[0] is a dummy entry (term 0)
+// so log index i always equals slice position n.log[i] (paper uses 1-based indices).
 type LogEntry struct {
 	termNo   int
-	logIndex int // derivable from slice position; matchIndex/nextIndex.
+	logIndex int // always equals the entry's index in n.log
 	Command  []byte
 }
 
@@ -33,15 +35,18 @@ type Node struct {
 	clients map[CandidateID]accordproto.AccordClient
 	role    Role
 
-	mu          sync.Mutex
-	currentTerm int
-	votedFor    *CandidateID
-	log         []LogEntry
+	mu           sync.Mutex
+	currentTerm  int
+	votedFor     *CandidateID
+	log          []LogEntry
+	stateMachine StateMachine
 
 	commitIndex int
 	lastApplied int
 
-	// initalised after election
+	// Leader volatile state, initialised on election:
+	// nextIndex[peer]  = index of the next log entry we will send to peer.
+	// matchIndex[peer] = highest log index known to be replicated on peer.
 	nextIndex  map[CandidateID]int
 	matchIndex map[CandidateID]int
 
@@ -54,13 +59,15 @@ type Node struct {
 
 // five indepent nodes ruinning locally, electing a leader maintaing leadership through heartbeats and electing another leader when the existing one stop.
 
-func NewNode(id CandidateID, peers []CandidateID) *Node {
+func NewNode(id CandidateID, peers []CandidateID, sm StateMachine) *Node {
 	return &Node{
-		id:         id,
-		peers:      peers,
-		clients:    make(map[CandidateID]accordproto.AccordClient, len(peers)),
-		resetTimer: make(chan struct{}, 1), // heartbeat handler can reqeust a reset without waiting for the timer goroutine to be ready to receive.
-		stopCh:     make(chan struct{}),
+		id:           id,
+		peers:        peers,
+		clients:      make(map[CandidateID]accordproto.AccordClient, len(peers)),
+		log:          []LogEntry{{termNo: 0, logIndex: 0}}, // INDEX 0
+		stateMachine: sm,
+		resetTimer:   make(chan struct{}, 1), // heartbeat handler can reqeust a reset without waiting for the timer goroutine to be ready to receive.
+		stopCh:       make(chan struct{}),
 	}
 }
 
@@ -171,18 +178,15 @@ func (n *Node) startElection() {
 	v := n.id
 	// points to the ID that was voted for in that term, not to n.id, which would silently change if the node's field ever changed.
 	n.votedFor = &v
-	// fmt.Printf("NodeID: %s, Term: %d.\n", n.id, n.currentTerm)
-	lastLogIndex := len(n.log)
-	var lastLogTerm int64
-	if len(n.log) > 0 {
-		lastLogTerm = int64(n.log[len(n.log)-1].termNo)
-	}
+	// With dummy log[0], last log index is len(log)-1 (0 when log has only the dummy).
+	lastLogIndex := n.lastLogIndex()
+	lastLogTerm := n.lastLogTerm()
 
 	req := &accordproto.RequestVoteRequest{
 		Term:         int64(term),
 		CandidateId:  string(n.id),
 		LastLogIndex: int64(lastLogIndex),
-		LastLogTerm:  lastLogTerm,
+		LastLogTerm:  int64(lastLogTerm),
 	}
 	peers := append([]CandidateID(nil), n.peers...)
 	n.mu.Unlock()
@@ -254,7 +258,10 @@ func (n *Node) becomeLeader() {
 	senderStop := make(chan struct{})
 	n.senderStop = senderStop
 
-	lastLogIndex := len(n.log)
+	// Optimistic start (5.3): assume each peer is up to date with us, i.e.
+	// nextIndex = lastLogIndex + 1. If a peer is behind, AppendEntries will be
+	// rejected and replicateTo decrements nextIndex until logs line up.
+	lastLogIndex := n.lastLogIndex()
 	n.nextIndex = make(map[CandidateID]int, len(n.peers))
 	n.matchIndex = make(map[CandidateID]int, len(n.peers))
 	for _, peer := range n.peers {
@@ -275,12 +282,15 @@ func (n *Node) becomeLeader() {
 	}
 }
 
+// appendSender is the dedicated long-lived goroutine for one peer.
+// In Raft a heartbeat is just an AppendEntries with an empty Entries slice,
+// so replicateTo handles both heartbeats and log replication.
 func (n *Node) appendSender(peer CandidateID, stop <-chan struct{}) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
-	// initial empty AppendEntries immediately on becoming leader
-	n.sendHeartbeat(peer)
+	// immediate AppendEntries on becoming leader (establishes leadership / no-op log push)
+	n.replicateTo(peer)
 
 	for {
 		select {
@@ -289,39 +299,29 @@ func (n *Node) appendSender(peer CandidateID, stop <-chan struct{}) {
 		case <-n.stopCh:
 			return
 		case <-ticker.C:
-			n.sendHeartbeat(peer)
+			n.replicateTo(peer)
 		}
 	}
 }
 
-func (n *Node) sendHeartbeat(peer CandidateID) {
-	n.mu.Lock()
-	if n.role != leader {
-		n.mu.Unlock()
-		return
-	}
-	req := &accordproto.AppendEntriesRequest{
-		Term:         int64(n.currentTerm),
-		LeaderId:     string(n.id),
-		LeaderCommit: int64(n.commitIndex),
-	}
-	n.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	rep, err := n.sendAppendEntries(ctx, peer, req)
-	if err != nil {
-		return
-	}
-
+// Propose submits a client command to be appended to the leader's log (§5.3).
+// Only the leader accepts proposals; on a non-leader this is a no-op for now
+// (Phase G adds proper client errors and leader redirection).
+// The per-peer senders pick up the new entry within one heartbeat interval.
+func (n *Node) Propose(command []byte) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if int(rep.Term) > n.currentTerm {
-		n.currentTerm = int(rep.Term)
-		n.votedFor = nil
-		n.stepDown()
+	if n.role != leader {
+		return
 	}
+	n.appendLocal(command)
+}
+
+// StateMachine exposes the node's state machine (used by tests/inspection).
+func (n *Node) StateMachine() StateMachine {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.stateMachine
 }
 
 // stepDown converts the node to follower and stops heartbeat senders.
@@ -363,15 +363,13 @@ func (n *Node) HandleRequestVote(req *accordproto.RequestVoteRequest) *accordpro
 		n.stepDown()
 	}
 
-	if n.votedFor == nil || *n.votedFor == CandidateID(req.CandidateId) {
+	// Election restriction (5.4): grant vote only if we haven't voted for someone
+	// else this term AND the candidate's log is at least as up-to-date as ours.
+	if (n.votedFor == nil || *n.votedFor == CandidateID(req.CandidateId)) &&
+		n.isUpToDate(int(req.LastLogTerm), int(req.LastLogIndex)) {
 		v := CandidateID(req.CandidateId)
 		n.votedFor = &v
-		n.resetElectionTimeout()
-
-		// To Do
-		// log consistency/freshness check
-		// candidate’s log is at least as up-to-date as receiver’s log
-		// before granting vote.
+		n.resetElectionTimeout() // election timer resets on granted votes
 
 		return &accordproto.RequestVoteResponse{
 			Term:        int64(n.currentTerm),
@@ -400,21 +398,18 @@ func (n *Node) HandleAppendEntries(req *accordproto.AppendEntriesRequest) *accor
 		n.currentTerm = int(req.Term)
 		n.votedFor = nil
 		n.stepDown()
-
-		// To Do
-		// prevLogIndex/prevLogTerm match,
-		// conflict delete,
-		// append entries,
-		// advance commitIndex from leaderCommit.
 	} else if n.role == candidate {
 		// AppendEntries RPC received from new leader (same term) -> convert to follower
 		n.stepDown()
 	}
 
+	// Reset election timeout for any AppendEntries from a legitimate current-term
+	// leader, EVEN if the log consistency check below fails. Otherwise log-repair
+	// rejections would let followers time out and start elections against a live leader.
 	n.resetElectionTimeout()
 
 	return &accordproto.AppendEntriesResponse{
 		Term:    int64(n.currentTerm),
-		Success: true,
+		Success: n.appendFromLeader(req),
 	}
 }
