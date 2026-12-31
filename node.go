@@ -1,8 +1,8 @@
 package accord
 
 import (
+	"bytes"
 	"context"
-	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -75,6 +75,10 @@ func (n *Node) SetClient(peer CandidateID, client accordproto.AccordClient) {
 	n.clients[peer] = client
 }
 
+func (n *Node) ID() CandidateID {
+	return n.id
+}
+
 func (n *Node) Term() int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -86,6 +90,66 @@ func (n *Node) LeaderTerm() (int, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.currentTerm, n.role == leader
+}
+
+// NodeStatus is a read-only snapshot of a node's observable Raft state.
+type NodeStatus struct {
+	ID           CandidateID
+	Role         string
+	Term         int
+	LastLogIndex int
+	CommitIndex  int
+	LastApplied  int
+}
+
+func (r Role) String() string {
+	switch r {
+	case follower:
+		return "follower"
+	case candidate:
+		return "candidate"
+	case leader:
+		return "leader"
+	default:
+		return "unknown"
+	}
+}
+
+// Status returns a thread-safe snapshot for inspection/CLI display.
+func (n *Node) Status() NodeStatus {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return NodeStatus{
+		ID:           n.id,
+		Role:         n.role.String(),
+		Term:         n.currentTerm,
+		LastLogIndex: n.lastLogIndex(),
+		CommitIndex:  n.commitIndex,
+		LastApplied:  n.lastApplied,
+	}
+}
+
+// LogEntryInfo is a copy of a log entry for inspection (no shared backing arrays).
+type LogEntryInfo struct {
+	Index   int
+	Term    int
+	Command []byte
+}
+
+// LogSnapshot returns a copy of log entries excluding the dummy entry at index 0.
+func (n *Node) LogSnapshot() []LogEntryInfo {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]LogEntryInfo, 0, len(n.log))
+	for i := 1; i < len(n.log); i++ {
+		e := n.log[i]
+		out = append(out, LogEntryInfo{
+			Index:   e.logIndex,
+			Term:    e.termNo,
+			Command: bytes.Clone(e.Command),
+		})
+	}
+	return out
 }
 
 func (n *Node) Start() {
@@ -111,8 +175,7 @@ func (n *Node) timerLoop() {
 			case leader:
 				// heartbeats are sent by the long-lived per-peer sender goroutines
 			default:
-				// if election timeout elapse: start new startElection
-				fmt.Printf("Election Timeout NodeID: %s\n", n.id)
+				// if election timeout elapses: start a new election
 				n.startElection()
 			}
 
@@ -274,7 +337,8 @@ func (n *Node) becomeLeader() {
 	n.mu.Unlock()
 
 	n.resetElectionTimeout() // switch timer to heartbeat interval
-	fmt.Printf("Leader NodeID: %s, Term: %d.\n", leaderID, term)
+	_ = term
+	_ = leaderID
 
 	// dedicated long-lived sender goroutine per peer
 	for _, peer := range n.peers {
@@ -305,16 +369,19 @@ func (n *Node) appendSender(peer CandidateID, stop <-chan struct{}) {
 }
 
 // Propose submits a client command to be appended to the leader's log (§5.3).
-// Only the leader accepts proposals; on a non-leader this is a no-op for now
-// (Phase G adds proper client errors and leader redirection).
-// The per-peer senders pick up the new entry within one heartbeat interval.
-func (n *Node) Propose(command []byte) {
+// It returns (logIndex, term, true) when the leader accepted the command into
+// its local log; otherwise ok is false (node is not leader / leadership changed).
+// Acceptance means appended locally, not committed — commitment requires majority.
+// The per-peer senders replicate the new entry within one heartbeat interval.
+func (n *Node) Propose(command []byte) (index int, term int, ok bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.role != leader {
-		return
+		return 0, n.currentTerm, false
 	}
 	n.appendLocal(command)
+	last := n.log[n.lastLogIndex()]
+	return last.logIndex, n.currentTerm, true
 }
 
 // StateMachine exposes the node's state machine (used by tests/inspection).
